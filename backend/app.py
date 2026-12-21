@@ -19,6 +19,7 @@ from starlette.datastructures import UploadFile
 from dotenv import load_dotenv
 from .auth import Auth, initialize_auth
 from .storyboard import draw_scene, plan_scenes
+from .smart_ppt.config import Settings as SmartSettings, enabled as smart_enabled
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / '.env')
@@ -34,8 +35,8 @@ app.mount('/static', StaticFiles(directory=FRONTEND), name='static')
 JOBS = {}; LOCK = threading.Lock(); POOL = ThreadPoolExecutor(max_workers=1)
 MAX_UPLOAD = 40 * 1024 * 1024
 MODES = {'ppt-video', 'text-video', 'text-audio', 'script'}
-OUTPUTS = {'video.mp4', 'audio.mp3', 'audio.wav', 'image.png', 'script.txt', 'subtitles.srt'}
-PRESENTATION_VISUALS = {'slides', 'explainer', 'illustrated'}
+OUTPUTS = {'video.mp4', 'audio.mp3', 'audio.wav', 'image.png', 'script.txt', 'subtitles.srt', 'storyboard.json', 'diagram.svg'}
+PRESENTATION_VISUALS = {'slides', 'explainer', 'illustrated', 'smart'}
 LANGUAGES = {'en': 'English', 'ta': 'Tamil', 'hi': 'Hindi'}
 Image.MAX_IMAGE_PIXELS = 25_000_000
 PIPE = {}
@@ -221,21 +222,23 @@ def explain_scripts(scripts, lang, detail='standard', progress=None):
         result.append(ai_rewrite(text, LANGUAGES[lang],context,detail))
     return result
 
-def speak(text, lang, speed, out):
+def speak(text, lang, speed, out, *, voice='auto'):
     src=out.with_suffix('.txt'); src.write_text(text,encoding='utf-8')
     exe=speech_program()
     if exe:
-        command([exe,'-b','1','-v',{'en':'en','ta':'ta','hi':'hi'}[lang],'-s',str(speed),'-f',src,'-w',out])
+        variant = {'auto': '', 'male': '+m2', 'female': '+f2'}[voice]
+        command([exe,'-b','1','-v',lang+variant,'-s',str(speed),'-f',src,'-w',out])
     elif sys.platform == 'win32':
         # Windows SAPI uses installed voices; fail rather than silently select a wrong language.
-        code='''import pyttsx3,sys\ne=pyttsx3.init(); lang=sys.argv[3]; voices=e.getProperty("voices")\nkeys={"en":("en", "english"),"ta":("ta", "tamil"),"hi":("hi", "hindi")}[lang]\nmatch=next((v for v in voices if any(k in (v.name+" "+v.id+" "+str(v.languages)).lower() for k in keys)),None)\nif not match and lang!="en": raise RuntimeError("Install a matching Windows voice or eSpeak NG")\nif match: e.setProperty("voice",match.id)\ne.setProperty("rate",int(sys.argv[4])); e.save_to_file(open(sys.argv[1],encoding="utf-8").read(),sys.argv[2]); e.runAndWait()'''
-        command([sys.executable,'-c',code,src,out,lang,speed])
+        code='''import pyttsx3,sys\ne=pyttsx3.init(); lang=sys.argv[3]; voice=sys.argv[5]; voices=e.getProperty("voices")\nkeys={"en":("en", "english"),"ta":("ta", "tamil"),"hi":("hi", "hindi")}[lang]\nmatch=next((v for v in voices if any(k in (v.name+" "+v.id+" "+str(v.languages)).lower() for k in keys) and (voice=="auto" or str(v.gender).lower()==voice)),None)\nif not match and (lang!="en" or voice!="auto"): raise RuntimeError("Install a matching Windows voice or eSpeak NG")\nif match: e.setProperty("voice",match.id)\ne.setProperty("rate",int(sys.argv[4])); e.save_to_file(open(sys.argv[1],encoding="utf-8").read(),sys.argv[2]); e.runAndWait()'''
+        command([sys.executable,'-c',code,src,out,lang,speed,voice])
     elif sys.platform == 'darwin' and lang=='en':
+        if voice != 'auto': raise RuntimeError('Choose Automatic voice on macOS or install eSpeak NG.')
         a=out.with_suffix('.aiff'); command(['say','-r',str(speed),'-f',src,'-o',a]); ff('-i',a,out)
     else: raise RuntimeError('Install eSpeak NG for the selected narration language.')
     if not out.exists() or out.stat().st_size < 100: raise RuntimeError('Speech synthesis produced no audio.')
 
-def render_slides(ppt, work):
+def render_slides(ppt, work, *, max_side=None, expected=None, check=None):
     pdf, scale = ppt, 1.4
     if ppt.suffix.lower() != '.pdf':
         lo=shutil.which('libreoffice') or shutil.which('soffice')
@@ -247,14 +250,20 @@ def render_slides(ppt, work):
                 if lo: break
         if not lo and sys.platform=='darwin': lo='/Applications/LibreOffice.app/Contents/MacOS/soffice'
         if not lo: raise RuntimeError('Install LibreOffice and add it to PATH.')
-        command([lo,'-env:UserInstallation='+ (work/'lo-profile').as_uri(),'--headless','--convert-to','pdf','--outdir',work,ppt], timeout=180)
+        pdf_filter = 'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}' if expected is not None else 'pdf'
+        command([lo,'-env:UserInstallation='+ (work/'lo-profile').as_uri(),'--headless','--convert-to',pdf_filter,'--outdir',work,ppt], timeout=180)
         pdf, scale = work / (ppt.stem + '.pdf'), 1.8
     images = []
     with open_pdf(pdf) as doc:
+        if expected is not None and len(doc) != expected:
+            raise ValueError('LibreOffice rendered a different slide count. Check for hidden slides or export a clean PPTX.')
         for i, page in enumerate(doc):
             path = work / f'slide{i:03}.png'
-            with closing(page), closing(page.render(scale=scale)) as bitmap:
-                bitmap.to_pil().convert('RGB').save(path)
+            with closing(page):
+                if check: check()
+                page_scale = min(scale, max_side/max(page.get_size())) if max_side else scale
+                with closing(page.render(scale=page_scale)) as bitmap:
+                    bitmap.to_pil().convert('RGB').save(path)
             images.append(path)
     return images
 
@@ -486,7 +495,10 @@ def run_job(j,mode,source,dest,opts):
         update(j,5,'Preparing input…',status='running')
         with tempfile.TemporaryDirectory(prefix='mediaforge-') as folder:
             work=Path(folder)
-            if mode=='ppt-video': ppt_video_job(j,source,work,dest,opts)
+            if mode=='ppt-video' and opts['ppt_visuals']=='smart':
+                from .smart_ppt.pipeline import smart_video
+                smart_video(j, source, work, dest, opts, sys.modules[__name__])
+            elif mode=='ppt-video': ppt_video_job(j,source,work,dest,opts)
             elif mode=='text-audio':
                 text=opts['prompt']; (dest/'script.txt').write_text(text,encoding='utf-8'); update(j,35,'Synthesizing speech…')
                 wav=work/'voice.wav'; speak(text,opts['language'],opts['speed'],wav); update(j,85,'Encoding audio…'); ff('-i',wav,'-c:a','libmp3lame','-q:a','3',dest/'audio.mp3')
@@ -532,6 +544,19 @@ def index(): return FileResponse(FRONTEND / 'index.html')
 
 @app.get('/api/health')
 def health(): return {'status':'ok'}
+
+@app.get('/api/smart-ppt/settings')
+def smart_settings(request: Request):
+    user(request)
+    if not smart_enabled():
+        return {'enabled': False}
+    try:
+        settings = SmartSettings.load()
+    except ValueError as exc:
+        return {'enabled': False, 'detail': str(exc)}
+    return {'enabled': True, 'language': settings.language, 'resolution': settings.resolution,
+            'ratio': settings.ratio, 'fps': settings.fps, 'allow_online_voice': settings.allow_cloud,
+            'tts_provider': settings.tts if settings.allow_cloud else 'offline'}
 
 @app.get('/api/system/capabilities')
 def capabilities(request:Request):
@@ -607,9 +632,16 @@ async def create(request: Request):
         prompt=str(form.get('prompt','')).strip(); engine=str(form.get('engine','motion'))
         if mode!='ppt-video':
             if not 1<=len(prompt)<=(12000 if mode=='text-audio' else 2000): raise HTTPException(400,'Enter a valid prompt.')
+        smart = mode == 'ppt-video' and form.get('ppt_visuals') == 'smart'
+        if smart:
+            if not smart_enabled(): raise HTTPException(400, 'Smart Animated Video is disabled on this server.')
+            try:
+                smart_config = SmartSettings.load()
+            except ValueError as exc:
+                raise HTTPException(503, str(exc)) from exc
         try:
             opts = dict(
-                prompt=prompt, language=str(form.get('language', 'en')), speed=int(str(form.get('speed', 155))),
+                prompt=prompt, language=str(form.get('language', smart_config.language if smart else 'en')), speed=int(str(form.get('speed', 155))),
                 seconds=int(str(form.get('seconds', 5))), seed=int(str(form.get('seed', 42))),
                 rewrite=form.get('rewrite', 'true') == 'true', subtitles=form.get('subtitles') == 'true',
                 wav=form.get('wav') == 'true', engine=engine, steps=int(str(form.get('steps', 25))),
@@ -619,7 +651,7 @@ async def create(request: Request):
                 ppt_visuals=str(form.get('ppt_visuals', 'slides')),
             )
         except (ValueError,TypeError): raise HTTPException(400,'Invalid options.')
-        res=str(form.get('resolution','720')); ratio=str(form.get('ratio','16:9')); dims={('480','16:9'):(854,480),('720','16:9'):(1280,720),('1080','16:9'):(1920,1080),('480','9:16'):(480,854),('720','9:16'):(720,1280),('1080','9:16'):(1080,1920),('480','1:1'):(480,480),('720','1:1'):(720,720),('1080','1:1'):(1080,1080)}
+        res=str(form.get('resolution',smart_config.resolution if smart else '720')); ratio=str(form.get('ratio',smart_config.ratio if smart else '16:9')); dims={('480','16:9'):(854,480),('720','16:9'):(1280,720),('1080','16:9'):(1920,1080),('480','9:16'):(480,854),('720','9:16'):(720,1280),('1080','9:16'):(1080,1920),('480','1:1'):(480,480),('720','1:1'):(720,720),('1080','1:1'):(1080,1080)}
         if (res,ratio) not in dims: raise HTTPException(400,'Invalid resolution.')
         opts['dimensions']=dims[(res,ratio)]
         if opts['detail'] not in {'brief','standard','detailed'}: raise HTTPException(400,'Invalid explanation settings.')
@@ -627,11 +659,21 @@ async def create(request: Request):
             raise HTTPException(400, 'Choose a valid presentation video style.')
         if opts['language'] not in {'en','ta','hi'} or not 100<=opts['speed']<=210 or not 2<=opts['seconds']<=12 or not 0<=opts['seed']<=2147483647 or not 5<=opts['steps']<=50 or not 1<=opts['guidance']<=15 or engine not in {'motion','generative'}: raise HTTPException(400,'Invalid settings.')
         if opts['scripts'] is not None and (not isinstance(opts['scripts'],list) or len(opts['scripts'])>35 or any(not isinstance(x,str) or not 1<=len(x)<=5000 for x in opts['scripts'])): raise HTTPException(400,'Invalid narration edits.')
+        if smart:
+            opts.update(voice=str(form.get('voice', 'auto')), tts_provider=str(form.get('tts_provider', smart_config.tts)),
+                        smart_config=smart_config)
+            if opts['voice'] not in {'auto','male','female'} or opts['tts_provider'] not in {'offline','edge'}:
+                raise HTTPException(400, 'Choose a valid narration voice and provider.')
+            if opts['tts_provider']=='edge' and (not smart_config.allow_cloud or form.get('cloud_consent')!='true'):
+                raise HTTPException(400, 'Online narration requires server permission and your consent.')
+            if opts['scripts'] is not None:
+                raise HTTPException(400, 'Smart Animated Video generates narration for each animation. Clear existing slide edits first.')
         dest.mkdir()
         if mode=='ppt-video': source=await save_presentation(form,dest)
         with LOCK:
             if sum(x['status'] in {'queued','running'} for x in JOBS.values())>=5: raise HTTPException(429,'Queue full; try again later.')
-            JOBS[j]={'id':j,'uid':u['id'],'mode':mode,'name':str(form.get('name','')).strip()[:100] or mode.replace('-',' ').title(),'status':'queued','progress':0,'message':'In queue','files':[],'created':time.time(),'engine':engine}; persist(j)
+            default_name = 'Smart Animated Video' if smart else mode.replace('-',' ').title()
+            JOBS[j]={'id':j,'uid':u['id'],'mode':mode,'name':str(form.get('name','')).strip()[:100] or default_name,'status':'queued','progress':0,'message':'In queue','files':[],'created':time.time(),'engine':engine}; persist(j)
         POOL.submit(run_job,j,mode,source,dest,opts); return {'id':j}
     except Exception:
         shutil.rmtree(dest,ignore_errors=True); raise

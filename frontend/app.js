@@ -24,6 +24,7 @@ const modes = [
 
 const pageTitles = {studio: 'Studio', projects: 'Projects', system: 'System & models', admin: 'Administration'};
 const presentationNotices = {
+  smart: 'Local AI interprets each slide and creates animated explanations with synchronized narration.',
   explainer: 'Ollama builds a storyboard from your presentation. The export includes a narrated video and a separate audio track.',
   illustrated: 'A local image model creates original artwork for each scene. On CPU, this can take several minutes per scene.',
   slides: 'Use the uploaded slides as the visuals. Download the narrated video and the audio track separately.',
@@ -42,6 +43,8 @@ let resendTimer;
 let resendAt = 0;
 let projects = [];
 let epoch = 0;
+let smartSettings = null;
+let smartDefaultsApplied = false;
 
 async function api(url, options) {
   const response = await fetch(url, options);
@@ -139,6 +142,13 @@ function showShell(user) {
   $('avatar').textContent = user.name.slice(0, 1).toUpperCase();
   $('adminNav').hidden = user.role !== 'admin';
   page('studio');
+  api('/api/smart-ppt/settings').then(settings => {
+    smartSettings = settings;
+    const option = $('ppt_visuals').querySelector('[value="smart"]');
+    option.disabled = !settings.enabled;
+    if (option.disabled && option.selected) $('ppt_visuals').value = 'explainer';
+    updateOptions();
+  }).catch(() => {});
 }
 
 function endSession() {
@@ -246,6 +256,14 @@ function updateOptions() {
   const generative = video && $('engine').value === 'generative';
   const style = $('ppt_visuals').value;
   const illustrated = ppt && style === 'illustrated';
+  const smart = ppt && style === 'smart';
+  if (smart && smartSettings?.enabled && !smartDefaultsApplied) {
+    $('language').value = smartSettings.language;
+    $('resolution').value = smartSettings.resolution;
+    $('ratio').value = smartSettings.ratio;
+    $('tts_provider').value = smartSettings.tts_provider;
+    smartDefaultsApplied = true;
+  }
 
   $('uploadGroup').hidden = !ppt;
   $('promptGroup').hidden = ppt;
@@ -261,7 +279,12 @@ function updateOptions() {
   $('aiOptions').hidden = !(video || illustrated);
   $('negativeGroup').hidden = generative;
   $('scriptGroup').hidden = !script;
-  $('extract').hidden = !ppt || !selectedFile;
+  $('extract').hidden = !ppt || !selectedFile || smart;
+  $('scripts').hidden = smart;
+  $('rewrite').parentElement.hidden = smart;
+  $('smartVoice').hidden = !smart;
+  $('edgeOption').hidden = $('edgeOption').disabled = !smartSettings?.allow_online_voice;
+  $('consentGroup').hidden = !smart || $('tts_provider').value !== 'edge';
   $('clearFile').hidden = !ppt || !selectedFile;
 
   let notice = presentationNotices[style];
@@ -371,7 +394,7 @@ async function showFiles(job) {
   $('empty').hidden = true;
   $('outputProject').textContent = job.name;
   $('outputProject').hidden = !job.name;
-  const order = ['video.mp4', 'image.png', 'audio.mp3', 'audio.wav', 'script.txt', 'subtitles.srt'];
+  const order = ['video.mp4', 'image.png', 'diagram.svg', 'audio.mp3', 'audio.wav', 'script.txt', 'subtitles.srt', 'storyboard.json'];
   const files = [...job.files].sort((a, b) => order.indexOf(a) - order.indexOf(b));
   for (const name of files) {
     const url = '/api/files/' + encodeURIComponent(job.id) + '/' + encodeURIComponent(name);
@@ -388,7 +411,12 @@ async function showFiles(job) {
     download.append(icon('download'), 'Download');
     bar.append(title, download);
     const ext = name.split('.').pop();
-    const player = document.createElement({mp4: 'video', mp3: 'audio', wav: 'audio', png: 'img'}[ext] ?? 'pre');
+    if (ext === 'json') {
+      wrap.append(bar);
+      results.append(wrap);
+      continue;
+    }
+    const player = document.createElement({mp4: 'video', mp3: 'audio', wav: 'audio', png: 'img', svg: 'img'}[ext] ?? 'pre');
     if (player.tagName === 'PRE') {
       player.textContent = 'Loading preview…';
       fetch(url).then(response => response.ok ? response.text() : 'Preview unavailable')
@@ -396,7 +424,7 @@ async function showFiles(job) {
         .catch(() => { player.textContent = 'Preview unavailable'; });
     } else {
       player.src = url;
-      if (player.tagName === 'IMG') player.alt = 'Generated video artwork';
+      if (player.tagName === 'IMG') player.alt = ext === 'svg' ? 'Generated presentation diagram' : 'Generated video artwork';
       else {
         player.controls = true;
         player.preload = 'metadata';
@@ -404,8 +432,66 @@ async function showFiles(job) {
       }
     }
     wrap.append(bar, player);
+    if (name === 'video.mp4' && files.includes('storyboard.json')) {
+      addSceneTimeline(player, wrap, job.id).catch(() => {});
+    }
     results.append(wrap);
   }
+}
+
+async function addSceneTimeline(video, wrapper, id) {
+  const storyboard = await api('/api/files/' + encodeURIComponent(id) + '/storyboard.json');
+  if (!wrapper.isConnected || !storyboard.scenes?.length || !Number.isFinite(storyboard.duration)) return;
+  const canvas = document.createElement('canvas');
+  canvas.width = 840;
+  canvas.height = 32;
+  canvas.className = 'scene-timeline';
+  canvas.setAttribute('aria-hidden', 'true');
+  const controls = document.createElement('div');
+  controls.className = 'scene-controls';
+  const label = document.createElement('label');
+  label.textContent = 'Scene';
+  const select = document.createElement('select');
+  for (const scene of storyboard.scenes) {
+    const option = document.createElement('option');
+    option.value = String(scene.start);
+    option.textContent = scene.topic;
+    select.append(option);
+  }
+  const cue = document.createElement('p');
+  cue.className = 'muted';
+  label.append(select);
+  controls.append(label, canvas, cue);
+  wrapper.append(controls);
+  select.onchange = () => { if (video.readyState) video.currentTime = Number(select.value); };
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  canvas.onclick = event => {
+    if (!video.readyState) return;
+    const phase = event.offsetX / canvas.clientWidth;
+    video.currentTime = Math.min(video.duration, Math.max(0, storyboard.duration * phase));
+  };
+  const draw = () => {
+    const duration = storyboard.duration;
+    const time = video.currentTime;
+    const active = storyboard.scenes.findLastIndex(scene => scene.start <= time);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const [index, scene] of storyboard.scenes.entries()) {
+      const left = scene.start / duration * canvas.width;
+      const width = scene.duration / duration * canvas.width;
+      ctx.fillStyle = index === active ? '#48a993' : index % 2 ? '#607588' : '#40586b';
+      ctx.fillRect(left, 7, Math.max(1, width - 2), 18);
+    }
+    ctx.fillStyle = '#f1ba59';
+    ctx.fillRect(Math.min(canvas.width - 3, time / duration * canvas.width), 3, 3, 26);
+    const scene = storyboard.scenes[Math.max(0, active)];
+    if (document.activeElement !== select && active >= 0) select.selectedIndex = active;
+    const segment = scene.segments.findLast(item => item.start <= time);
+    cue.textContent = segment?.visual_action.label ?? scene.topic;
+  };
+  video.addEventListener('timeupdate', draw);
+  video.addEventListener('loadedmetadata', draw);
+  draw();
 }
 
 function updateProgress(job) {
@@ -456,7 +542,7 @@ function jobForm() {
   if (mode.id === 'ppt-video') {
     if (!selectedFile) throw Error('Choose a presentation to upload.');
     data.set('file', selectedFile);
-    const scripts = [...$('scripts').querySelectorAll('textarea')].map(input => input.value.trim());
+    const scripts = $('scripts').hidden ? [] : [...$('scripts').querySelectorAll('textarea')].map(input => input.value.trim());
     if (scripts.some(text => !text)) throw Error('Fill in the narration for each slide or extract it again.');
     if (scripts.length) data.set('scripts', JSON.stringify(scripts));
   } else {
@@ -465,7 +551,8 @@ function jobForm() {
     data.set('prompt', prompt);
   }
   const fields = ['language', 'speed', 'seconds', 'seed', 'steps', 'guidance', 'negative', 'resolution',
-                  'ratio', 'engine', 'ppt_visuals', 'script_type', 'detail', 'rewrite', 'subtitles', 'wav'];
+                  'ratio', 'engine', 'ppt_visuals', 'script_type', 'detail', 'rewrite', 'subtitles', 'wav',
+                  'voice', 'tts_provider', 'cloud_consent'];
   for (const name of fields) {
     const input = $(name);
     if (input.closest('[hidden]')) continue;
@@ -709,6 +796,10 @@ for (const event of ['dragover', 'dragleave', 'drop']) {
 }
 $('clearFile').onclick = () => setFile(null);
 $('extract').onclick = extractNarration;
+$('tts_provider').onchange = () => {
+  $('cloud_consent').checked = false;
+  updateOptions();
+};
 
 $('form').onsubmit = async event => {
   event.preventDefault();
@@ -717,6 +808,7 @@ $('form').onsubmit = async event => {
   let data;
   try { data = jobForm(); } catch (error) { showError(error.message); return; }
   if (!data) return;
+  if (data.get('cloud_consent') === 'true') $('cloud_consent').checked = false;
   const run = ++epoch;
   busy = true;
   updateButtons();
@@ -724,7 +816,7 @@ $('form').onsubmit = async event => {
   $('outputProject').hidden = true;
   $('empty').hidden = true;
   $('progress').hidden = false;
-  updateProgress({progress: 0, message: 'Submitting project…', status: 'submitting'});
+  updateProgress({progress: 0, message: mode.id === 'ppt-video' ? 'Uploading presentation…' : 'Submitting project…', status: 'submitting'});
   try {
     const {id} = await api('/api/jobs', {method: 'POST', body: data});
     if (run !== epoch) return;
