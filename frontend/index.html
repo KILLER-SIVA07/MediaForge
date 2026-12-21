@@ -7,7 +7,7 @@
   <title>MediaForge Studio</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23265343'/%3E%3Cpath d='M7 13h18v13H7zM7 13l-1-5 17-4 1 5M11 7l4 4m3-6 4 4' fill='none' stroke='white' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css?v=studio">
-  <script src="/static/app.js?v=signup" defer></script>
+  <script src="/static/app.js?v=smart-ppt" defer></script>
 </head>
 <body>
   <section id="auth" class="auth" aria-labelledby="authTitle" hidden>
@@ -121,6 +121,7 @@
                   <label>Presentation visuals
                     <select id="ppt_visuals">
                       <option value="explainer" selected>Original AI explainer</option>
+                      <option value="smart">Smart Animated Video</option>
                       <option value="illustrated">AI illustrations</option>
                       <option value="slides">Original slides</option>
                     </select>
@@ -141,6 +142,13 @@
                     <select id="language"><option value="en">English</option><option value="ta">Tamil</option><option value="hi">Hindi</option></select>
                   </label>
                   <label>Words per minute <input id="speed" type="number" min="100" max="210" value="155"></label>
+                </div>
+                <div id="smartVoice" class="form-stack" hidden>
+                  <div class="options">
+                    <label>Voice <select id="voice"><option value="auto">Automatic</option><option value="female">Female</option><option value="male">Male</option></select></label>
+                    <label>Speech provider <select id="tts_provider"><option value="offline">Offline on this computer</option><option id="edgeOption" value="edge" hidden disabled>Microsoft Edge TTS (online)</option></select></label>
+                  </div>
+                  <label class="check" id="consentGroup" hidden><input id="cloud_consent" type="checkbox"> Send narration text to Microsoft Edge TTS for this video</label>
                 </div>
                 <label class="check" id="wavGroup"><input id="wav" type="checkbox"> Include WAV audio</label>
 
